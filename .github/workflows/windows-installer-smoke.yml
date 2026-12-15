@@ -34,6 +34,17 @@ jobs:
         run: |
           python -m pip install -r requirements.txt pyinstaller
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $site = python -c "import sysconfig; print(sysconfig.get_path('purelib'))"
+          $driver = Join-Path $site 'vgamepad\win\vigem\install\x64\ViGEmBusSetup_x64.msi'
+          if (!(Test-Path $driver)) { throw 'Bundled ViGEmBus installer is missing.' }
+          $driverLog = Join-Path $env:RUNNER_TEMP 'vigembus-install.log'
+          $setup = Start-Process -FilePath msiexec.exe -ArgumentList '/i', ('"{0}"' -f $driver), '/qn', '/norestart', '/L*v', ('"{0}"' -f $driverLog) -Wait -PassThru
+          if ($setup.ExitCode -notin @(0, 3010)) {
+            if (Test-Path $driverLog) { Get-Content $driverLog -Tail 70 }
+            throw "ViGEmBus installer exited $($setup.ExitCode)."
+          }
+          python -c "import vgamepad"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m PyInstaller --noconfirm backend.spec
       - name: Build NSIS installer without publishing
         run: npm run dist -- --win nsis --x64 --publish never
