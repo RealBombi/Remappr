@@ -1,0 +1,96 @@
+name: Remappr Windows installer smoke test
+on:
+  push:
+    branches: [qa/pr-15-windows-installer]
+permissions:
+  contents: read
+jobs:
+  installer:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      VGAMEPAD_SKIP_VIGEMBUS_INSTALL: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          architecture: x64
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install dependencies and verify patched versions
+        run: |
+          npm ci --no-fund --no-audit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm ls tar cross-spawn --all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node -e "const p=require('./package-lock.json').packages;for(const [n,v] of [['cross-spawn','7.1.2'],['tar','8.1.0']]){const a=Object.entries(p).filter(([k])=>k.endsWith('/'+n));if(!a.length || a.some(([,x])=>x.version!==v)) process.exit(1)}"
+      - name: Build backend
+        working-directory: backend
+        run: |
+          python -m pip install -r requirements.txt pyinstaller
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $site = python -c "import sysconfig; print(sysconfig.get_path('purelib'))"
+          $driver = Join-Path $site 'vgamepad\win\vigem\install\x64\ViGEmBusSetup_x64.msi'
+          if (!(Test-Path $driver)) { throw 'Bundled ViGEmBus installer is missing.' }
+          $driverLog = Join-Path $env:RUNNER_TEMP 'vigembus-install.log'
+          $setup = Start-Process -FilePath msiexec.exe -ArgumentList '/i', ('"{0}"' -f $driver), '/qn', '/norestart', '/L*v', ('"{0}"' -f $driverLog) -Wait -PassThru
+          if ($setup.ExitCode -notin @(0, 3010)) {
+            if (Test-Path $driverLog) { Get-Content $driverLog -Tail 70 }
+            throw "ViGEmBus installer exited $($setup.ExitCode)."
+          }
+          python -c "import vgamepad"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m PyInstaller --noconfirm backend.spec
+      - name: Build NSIS installer without publishing
+        run: npm run dist -- --win nsis --x64 --publish never
+      - name: Install and launch Remappr
+        run: |
+          $files = @(Get-ChildItem dist-electron -File -Filter '*.exe')
+          if ($files.Count -ne 1) { throw "Expected one NSIS installer, found $($files.Count)." }
+          $target = Join-Path $env:RUNNER_TEMP 'remappr-smoke'
+          $setup = Start-Process -FilePath $files[0].FullName -ArgumentList '/S', "/D=$target" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "NSIS exited $($setup.ExitCode)." }
+          $app = Join-Path $target 'Remappr.exe'
+          $backend = Join-Path $target 'resources\backend\backend.exe'
+          if (!(Test-Path $app) -or !(Test-Path $backend)) { throw 'Missing installed app or backend.' }
+          $process = Start-Process -FilePath $app -PassThru
+          try {
+            $launched = $false
+            for ($i = 0; $i -lt 45; $i++) {
+              if ($process.HasExited) { throw "Remappr exited $($process.ExitCode)." }
+              $child = Get-CimInstance Win32_Process -Filter "Name='backend.exe' AND ParentProcessId=$($process.Id)" | Where-Object { $_.ExecutablePath -eq $backend }
+              if ($child) { $launched = $true; break }
+              Start-Sleep -Seconds 1
+            }
+            if (!$launched) { throw 'Remappr did not start its bundled backend.' }
+            Start-Sleep -Seconds 3
+            if (!(Get-Process -Id $child.ProcessId -ErrorAction SilentlyContinue)) { throw 'Bundled backend exited early.' }
+            Write-Output 'Installed Remappr launched its bundled backend.'
+          } finally {
+            if (!$process.HasExited) { Stop-Process -Id $process.Id }
+          }
+          $info = [System.Diagnostics.ProcessStartInfo]::new($backend)
+          $info.UseShellExecute = $false
+          $info.RedirectStandardInput = $true
+          $info.RedirectStandardOutput = $true
+          $info.RedirectStandardError = $true
+          $p = [System.Diagnostics.Process]::Start($info)
+          try {
+            $out = $p.StandardOutput.ReadToEndAsync()
+            $err = $p.StandardError.ReadToEndAsync()
+            $p.StandardInput.WriteLine('{"type":"check_emulation"}')
+            $p.StandardInput.WriteLine('{"type":"exit"}')
+            $p.StandardInput.Close()
+            if (!$p.WaitForExit(30000)) { throw 'Backend did not complete the IPC smoke test.' }
+            $stdout = $out.GetAwaiter().GetResult()
+            $stderr = $err.GetAwaiter().GetResult()
+            Write-Output $stdout
+            if ($p.ExitCode -ne 0 -or $stdout -notmatch '"type"\s*:\s*"emulation_status"') { throw "Bundled backend did not respond to IPC: $stderr" }
+          } finally {
+            if (!$p.HasExited) { $p.Kill() }
+          }
